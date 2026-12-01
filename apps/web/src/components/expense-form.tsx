@@ -12,6 +12,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Info } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { Expense } from '@life-track/shared';
@@ -20,9 +21,14 @@ import { useI18n } from '@/lib/i18n/i18n-context';
 interface ExpenseformProps {
   onSuccess?: () => void;
   initialData?: Expense;
+  hasBankConnection?: boolean;
 }
 
-export function ExpenseForm({ onSuccess, initialData }: ExpenseformProps) {
+export function ExpenseForm({
+  onSuccess,
+  initialData,
+  hasBankConnection = false,
+}: ExpenseformProps) {
   const [loading, setLoading] = useState(false);
   const { t } = useI18n();
 
@@ -56,6 +62,13 @@ export function ExpenseForm({ onSuccess, initialData }: ExpenseformProps) {
         </CardTitle>
       </CardHeader>
       <CardContent>
+        {!initialData && hasBankConnection && (
+          <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-blue-500/30 bg-blue-500/10 p-3 text-xs leading-relaxed text-blue-700 dark:text-blue-200">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-500" />
+            <span>{t('bank_sync_manual_warning')}</span>
+          </div>
+        )}
+
         <form action={clientAction} className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="title">{t('description')}</Label>

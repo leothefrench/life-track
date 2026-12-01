@@ -490,6 +490,8 @@ export const translations = {
     paywall_back_dashboard: 'Retour au tableau de bord',
     paywall_cta: 'Passer à Life-Track Pro',
     close: 'Fermer',
+
+    bank_sync_manual_warning: 'Banque connectée : vos paiements par carte sont importés automatiquement. Ne saisissez ici que vos espèces ou un autre compte.',
   },
 
   en: {
@@ -960,6 +962,7 @@ export const translations = {
     paywall_back_dashboard: 'Back to Dashboard',
     paywall_cta: 'Upgrade to Life-Track Pro',
     close: 'Close',
+    bank_sync_manual_warning: 'Bank connected: card payments are imported automatically. Only enter cash or other accounts here.',
   },
 
   de: {
@@ -1435,6 +1438,8 @@ export const translations = {
     paywall_back_dashboard: 'Zurück zum Dashboard',
     paywall_cta: 'Auf Life-Track Pro upgraden',
     close: 'Schließen',
+
+    bank_sync_manual_warning: 'Bank verbunden: Kartenzahlungen werden automatisch importiert. Erfassen Sie hier nur Bargeld oder andere Konten.',
   },
 
   es: {
@@ -1912,6 +1917,8 @@ export const translations = {
     paywall_back_dashboard: 'Volver al Panel',
     paywall_cta: 'Mejorar a Life-Track Pro',
     close: 'Cerrar',
+
+    bank_sync_manual_warning: 'Banco conectado: los pagos con tarjeta se importan automáticamente. Introduce aquí solo efectivo u otras cuentas.',
   },
 
   pt: {
@@ -2386,6 +2393,8 @@ export const translations = {
     paywall_back_dashboard: 'Voltar ao Painel',
     paywall_cta: 'Mudar para Life-Track Pro',
     close: 'Fechar',
+
+    bank_sync_manual_warning: 'Banco conectado: os pagamentos com cartão são importados automaticamente. Insira aqui apenas dinheiro ou outras contas.',
   },
 } as const;
 

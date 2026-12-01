@@ -6,93 +6,19 @@ import { prisma } from '@life-track/db';
 import { Products, CountryCode, LinkTokenCreateRequest } from 'plaid';
 import { categorizeTransactions } from './ai';
 import { getLocalFallbackCategory } from '@/lib/categorizer';
+import { mapPlaidToCategory } from '@/lib/plaid-mapper';
 import { revalidatePath } from 'next/cache';
 
-// Table de correspondance officielle Plaid -> Life-Track
-function mapPlaidToCategory(trx: any): string | null {
-  const pfc = trx.personal_finance_category?.primary?.toUpperCase() || '';
-  const legacyCat = (trx.category || []).join(' ').toUpperCase();
-  const fullPlaid = `${pfc} ${legacyCat}`;
-
-  // ALIMENTATION
-  if (
-    fullPlaid.includes('FOOD') ||
-    fullPlaid.includes('DRINK') ||
-    fullPlaid.includes('RESTAURANT') ||
-    fullPlaid.includes('GROCERIES') ||
-    fullPlaid.includes('SUPERMARKET') ||
-    fullPlaid.includes('FAST_FOOD')
-  ) {
-    return 'ALIMENTATION';
-  }
-
-  // TRANSPORT
-  if (
-    fullPlaid.includes('TRANSPORT') ||
-    fullPlaid.includes('TRAVEL') ||
-    fullPlaid.includes('GAS') ||
-    fullPlaid.includes('TAXI') ||
-    fullPlaid.includes('AIRLINES') ||
-    fullPlaid.includes('TOLLS') ||
-    fullPlaid.includes('PARKING')
-  ) {
-    return 'TRANSPORT';
-  }
-
-  // ENERGIE & CHARGES
-  if (
-    fullPlaid.includes('UTILITIES') ||
-    fullPlaid.includes('ELECTRIC') ||
-    fullPlaid.includes('GAS_POWER') ||
-    fullPlaid.includes('WATER')
-  ) {
-    return 'ENERGIE';
-  }
-
-  // LOGEMENT
-  if (
-    fullPlaid.includes('RENT') ||
-    fullPlaid.includes('MORTGAGE') ||
-    fullPlaid.includes('HOUSING') ||
-    fullPlaid.includes('REAL_ESTATE')
-  ) {
-    return 'LOGEMENT';
-  }
-
-  // ABONNEMENTS
-  if (
-    fullPlaid.includes('SUBSCRIPTION') ||
-    fullPlaid.includes('TELECOM') ||
-    fullPlaid.includes('CABLE') ||
-    fullPlaid.includes('INTERNET') ||
-    fullPlaid.includes('PHONE')
-  ) {
-    return 'ABONNEMENTS';
-  }
-
-  // SANTE
-  if (
-    fullPlaid.includes('MEDICAL') ||
-    fullPlaid.includes('HEALTH') ||
-    fullPlaid.includes('PHARMACY') ||
-    fullPlaid.includes('DENTAL')
-  ) {
-    return 'SANTE';
-  }
-
-  // LOISIRS
-  if (
-    fullPlaid.includes('ENTERTAINMENT') ||
-    fullPlaid.includes('RECREATION') ||
-    fullPlaid.includes('SPORT') ||
-    fullPlaid.includes('THEATER') ||
-    fullPlaid.includes('GAMES')
-  ) {
-    return 'LOISIRS';
-  }
-
-  return null;
-}
+const VALID_CATEGORIES = [
+  'LOGEMENT',
+  'ENERGIE',
+  'ALIMENTATION',
+  'TRANSPORT',
+  'ABONNEMENTS',
+  'LOISIRS',
+  'SANTE',
+  'AUTRE',
+];
 
 export async function createLinkToken(lang: string = 'fr') {
   const session = await auth();
@@ -114,8 +40,6 @@ export async function createLinkToken(lang: string = 'fr') {
     de: 'de',
   };
 
-  const language = plaidLanguageMap[lang] || 'en';
-
   const configs: LinkTokenCreateRequest = {
     user: { client_user_id: session.user.id },
     client_name: 'Life-Track',
@@ -127,7 +51,7 @@ export async function createLinkToken(lang: string = 'fr') {
       CountryCode.De,
       CountryCode.Gb,
     ],
-    language,
+    language: plaidLanguageMap[lang] || 'en',
   };
 
   try {
@@ -160,15 +84,12 @@ export async function exchangePublicToken(
       public_token: publicToken,
     });
 
-    const accessToken = response.data.access_token;
-    const itemId = response.data.item_id;
-
     await prisma.bankConnection.create({
       data: {
         userId: session.user.id,
-        accessToken: accessToken,
-        itemId: itemId,
-        institutionName: institutionName,
+        accessToken: response.data.access_token,
+        itemId: response.data.item_id,
+        institutionName,
       },
     });
 
@@ -201,25 +122,74 @@ export async function syncTransactions() {
   const now = new Date();
   const start = new Date();
   start.setDate(now.getDate() - 30);
-  const startDate = start.toISOString().split('T')[0];
-  const endDate = now.toISOString().split('T')[0];
 
   try {
     const response = await plaidClient.transactionsGet({
       access_token: connection.accessToken,
-      start_date: startDate,
-      end_date: endDate,
+      start_date: start.toISOString().split('T')[0],
+      end_date: now.toISOString().split('T')[0],
     });
 
     const transactions = response.data.transactions;
+    const transactionsToCreate: typeof transactions = [];
 
-    // Détection des transactions nécessitant l'IA
-    const ambiguousTitles: string[] = [];
     for (const trx of transactions) {
-      const plaidMatch = mapPlaidToCategory(trx);
-      const textMatch = getLocalFallbackCategory(trx.merchant_name || trx.name);
-      if (!plaidMatch && textMatch === 'AUTRE') {
-        ambiguousTitles.push(trx.merchant_name || trx.name);
+      const plaidIds = trx.pending_transaction_id
+        ? [trx.transaction_id, trx.pending_transaction_id]
+        : [trx.transaction_id];
+
+      // 1. Déjà importée via ID Plaid (ou transition "en attente" -> "débitée")
+      const alreadyImported = await prisma.expense.findFirst({
+        where: {
+          userId: session.user.id,
+          plaidTransactionId: { in: plaidIds },
+        },
+      });
+
+      if (alreadyImported) {
+        if (alreadyImported.plaidTransactionId !== trx.transaction_id) {
+          await prisma.expense.update({
+            where: { id: alreadyImported.id },
+            data: { plaidTransactionId: trx.transaction_id },
+          });
+        }
+        continue;
+      }
+
+      // 2. Fusion silencieuse avec une saisie manuelle (même montant ± 3 jours)
+      const trxAmount = Math.abs(trx.amount);
+      const trxDate = new Date(trx.date);
+      const minDate = new Date(trxDate);
+      minDate.setUTCDate(minDate.getUTCDate() - 3);
+      const maxDate = new Date(trxDate);
+      maxDate.setUTCDate(maxDate.getUTCDate() + 3);
+
+      const manualMatch = await prisma.expense.findFirst({
+        where: {
+          userId: session.user.id,
+          plaidTransactionId: null,
+          amount: { gte: trxAmount - 0.005, lte: trxAmount + 0.005 },
+          date: { gte: minDate, lte: maxDate },
+        },
+        orderBy: { date: 'desc' },
+      });
+
+      if (manualMatch) {
+        await prisma.expense.update({
+          where: { id: manualMatch.id },
+          data: { plaidTransactionId: trx.transaction_id },
+        });
+        continue;
+      }
+
+      transactionsToCreate.push(trx);
+    }
+
+    const ambiguousTitles: string[] = [];
+    for (const trx of transactionsToCreate) {
+      const displayName = trx.merchant_name || trx.name;
+      if (!mapPlaidToCategory(trx) && getLocalFallbackCategory(displayName) === 'AUTRE') {
+        ambiguousTitles.push(displayName);
       }
     }
 
@@ -228,52 +198,30 @@ export async function syncTransactions() {
         ? await categorizeTransactions(ambiguousTitles)
         : {};
 
-    const validCategories = [
-      'LOGEMENT',
-      'ENERGIE',
-      'ALIMENTATION',
-      'TRANSPORT',
-      'ABONNEMENTS',
-      'LOISIRS',
-      'SANTE',
-      'AUTRE',
-    ];
-
-    for (const trx of transactions) {
+    for (const trx of transactionsToCreate) {
       const displayName = trx.merchant_name || trx.name;
+      let finalCategory =
+        mapPlaidToCategory(trx) || getLocalFallbackCategory(displayName);
 
-      const existing = await prisma.expense.findFirst({
-        where: {
+      if (finalCategory === 'AUTRE' && aiCategoriesMap[displayName]) {
+        finalCategory = aiCategoriesMap[displayName];
+      }
+
+      finalCategory = (finalCategory || 'AUTRE').toUpperCase();
+      if (!VALID_CATEGORIES.includes(finalCategory)) {
+        finalCategory = 'AUTRE';
+      }
+
+      await prisma.expense.create({
+        data: {
           userId: session.user.id,
           title: displayName,
+          amount: Math.abs(trx.amount),
+          category: finalCategory as any,
+          plaidTransactionId: trx.transaction_id,
           date: new Date(trx.date),
         },
       });
-
-      if (!existing) {
-        // Ordre de priorité : 1. Catégorie native Plaid -> 2. Dictionnaire local -> 3. IA -> 4. AUTRE
-        let finalCategory =
-          mapPlaidToCategory(trx) || getLocalFallbackCategory(displayName);
-
-        if (finalCategory === 'AUTRE' && aiCategoriesMap[displayName]) {
-          finalCategory = aiCategoriesMap[displayName];
-        }
-
-        finalCategory = (finalCategory || 'AUTRE').toUpperCase();
-        if (!validCategories.includes(finalCategory)) {
-          finalCategory = 'AUTRE';
-        }
-
-        await prisma.expense.create({
-          data: {
-            userId: session.user.id,
-            title: displayName,
-            amount: Math.abs(trx.amount),
-            category: finalCategory as any,
-            date: new Date(trx.date),
-          },
-        });
-      }
     }
 
     revalidatePath('/dashboard');

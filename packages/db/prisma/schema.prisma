@@ -65,16 +65,19 @@ model Session {
 }
 
 model Expense {
-  id              String   @id @default(cuid())
-  title           String   // Le libellé brut de la banque
-  merchant        String?  // Le nom propre identifié par l'IA (ex: Netflix, EDF)
-  amount          Float
-  category        Category
-  isSubscription  Boolean  @default(false) // Pour isoler les contrats
-  date            DateTime @default(now())
-  
-  userId          String
-  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id                 String   @id @default(cuid())
+  title              String  
+  merchant           String?  
+  amount             Float
+  category           Category
+  isSubscription     Boolean  @default(false) 
+  plaidTransactionId String?  
+  date               DateTime @default(now())
+
+  userId             String
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, plaidTransactionId])
 }
 
 model Insight {
