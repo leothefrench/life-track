@@ -14,7 +14,13 @@ import {
 import { ExpenseForm } from '@/components/expense-form';
 import { useI18n } from '@/lib/i18n/i18n-context';
 
-export function AddExpenseDialog() {
+interface AddExpenseDialogProps {
+  hasBankConnection?: boolean;
+}
+
+export function AddExpenseDialog({
+  hasBankConnection = false,
+}: AddExpenseDialogProps) {
   const [open, setOpen] = useState(false);
   const { t } = useI18n();
 
@@ -33,7 +39,10 @@ export function AddExpenseDialog() {
             {t('add_expense_dialog_desc')}
           </DialogDescription>
         </DialogHeader>
-        <ExpenseForm onSuccess={() => setOpen(false)} />
+        <ExpenseForm
+          onSuccess={() => setOpen(false)}
+          hasBankConnection={hasBankConnection}
+        />
       </DialogContent>
     </Dialog>
   );

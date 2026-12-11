@@ -151,7 +151,7 @@ export default async function DashboardPage() {
           {isPremium && (isBankConnected ? <SyncButton /> : <PlaidLink />)}
 
           {/* 2. Bouton Dépense */}
-          <AddExpenseDialog />
+          <AddExpenseDialog hasBankConnection={isBankConnected}
         </div>
       </div>
 
