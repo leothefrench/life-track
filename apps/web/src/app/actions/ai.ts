@@ -8,11 +8,36 @@ import { getAffiliateLink } from '@/lib/affiliates';
 import { extractJsonFromResponse } from '@/lib/ai-parser';
 import { getLocalFallbackCategory } from '@/lib/categorizer';
 import { generateLocalAudit, FallbackInsight } from '@/lib/audit-fallback';
+import { AI_MESSAGES, LANG_NAMES, normalizeLang } from '@/lib/ai-messages';
+
+const AUDIT_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes entre 2 audits
+const CATEGORIZE_COOLDOWN_MS = 60 * 1000; // 1 minute par instance serveur
+const MAX_AUDIT_EXPENSES = 100;
+const MAX_CATEGORIZE_TITLES = 30;
+const MAX_TITLE_LENGTH = 100;
+
+const lastCategorizeByUser = new Map<string, number>();
 
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY || '';
   if (!apiKey) throw new Error('Clé API Gemini non configurée.');
   return new GoogleGenAI({ apiKey });
+}
+
+async function requirePremiumUser(userId: string): Promise<boolean> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { isPremium: true },
+  });
+  return Boolean(user?.isPremium);
+}
+
+function buildLocalCategories(titles: string[]): Record<string, string> {
+  const fallback: Record<string, string> = {};
+  for (const title of titles) {
+    fallback[title] = getLocalFallbackCategory(title);
+  }
+  return fallback;
 }
 
 async function callGeminiWithRetry<T>(
@@ -44,42 +69,61 @@ export async function runSmartAudit(language: string = 'fr') {
   if (!session?.user?.id) throw new Error('Non autorisé');
 
   const userId = session.user.id;
+  const safeLang = normalizeLang(language);
+
+  if (!(await requirePremiumUser(userId))) {
+    return { success: false, message: AI_MESSAGES.proOnly[safeLang] };
+  }
+
+  // Cooldown 10 min stocké en base (résiste aux redémarrages serverless Vercel)
+  const lastInsight = await prisma.insight.findFirst({
+    where: { userId },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+
+  if (lastInsight) {
+    const elapsed = Date.now() - new Date(lastInsight.createdAt).getTime();
+    if (elapsed < AUDIT_COOLDOWN_MS) {
+      const remainingMin = Math.max(
+        1,
+        Math.ceil((AUDIT_COOLDOWN_MS - elapsed) / 60_000),
+      );
+      return {
+        success: false,
+        message: AI_MESSAGES.cooldown[safeLang](remainingMin),
+      };
+    }
+  }
+
   const ninetyDaysAgo = new Date();
   ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
 
   const expenses = await prisma.expense.findMany({
-    where: { userId: userId, date: { gte: ninetyDaysAgo } },
+    where: { userId, date: { gte: ninetyDaysAgo } },
     orderBy: { date: 'desc' },
+    take: MAX_AUDIT_EXPENSES,
   });
 
-  const LANG_NAMES: Record<string, string> = {
-    fr: 'Français',
-    en: 'English',
-    de: 'Deutsch',
-    es: 'Español',
-    pt: 'Português',
-  };
-
   if (expenses.length < 3) {
-    const notEnough: Record<string, string> = {
-      fr: 'Pas assez de données (minimum 3 dépenses sur 90 jours requises).',
-      en: 'Not enough data (minimum 3 expenses over 90 days required).',
-      de: 'Nicht genügend Daten (mindestens 3 Ausgaben erforderlich).',
-      es: 'Insuficientes datos (mínimo 3 gastos requeridos).',
-      pt: 'Dados insuficientes (mínimo de 3 despesas necessárias).',
-    };
-    return { success: false, message: notEnough[language] || notEnough.fr };
+    return { success: false, message: AI_MESSAGES.notEnoughData[safeLang] };
   }
+
+  const compactExpenses = expenses.map((e) => ({
+    title: e.title.slice(0, MAX_TITLE_LENGTH),
+    amount: e.amount,
+    category: e.category,
+    isSubscription: e.isSubscription,
+    date: new Date(e.date).toISOString().split('T')[0],
+  }));
 
   let insights: FallbackInsight[] | null = null;
 
   // 1. Tentative IA
   try {
-    const prompt = `Analyze these expenses: ${JSON.stringify(expenses)}. 
+    const prompt = `Analyze these expenses: ${JSON.stringify(compactExpenses)}. 
 Identify saving opportunities and anomalies.
-IMPORTANT: Write all titles and descriptions in ${
-      LANG_NAMES[language] || 'Français'
-    }.
+IMPORTANT: Write all titles and descriptions in ${LANG_NAMES[safeLang]}.
 
 Generate a JSON array of up to 5 objects:
 [{ 
@@ -105,51 +149,73 @@ Reply only with valid JSON.`;
     if (parsed && Array.isArray(parsed) && parsed.length > 0) {
       insights = parsed;
     }
-  } catch (error) {
+  } catch {
     console.warn('Gemini indisponible : bascule sur l’algorithme local.');
   }
 
   // 2. Filet de secours local garanti
   if (!insights || insights.length === 0) {
-    insights = generateLocalAudit(expenses, language);
+    insights = generateLocalAudit(expenses, safeLang);
   }
 
   // 3. Enregistrement en base de données
-  await prisma.insight.deleteMany({ where: { userId: userId } });
+  await prisma.insight.deleteMany({ where: { userId } });
 
-  const insightPromises = insights.map((insight) => {
-    const linkSource =
-      insight.category || `${insight.title} ${insight.description}`;
-    const link =
-      insight.type === 'SAVING' ? getAffiliateLink(linkSource) : null;
+  await Promise.all(
+    insights.map((insight) => {
+      const linkSource =
+        insight.category || `${insight.title} ${insight.description}`;
+      const link =
+        insight.type === 'SAVING' ? getAffiliateLink(linkSource) : null;
 
-    return prisma.insight.create({
-      data: {
-        userId: userId,
-        type: insight.type || 'INFO',
-        title: insight.title || 'Conseil financier',
-        description: insight.description || '',
-        potentialSaving:
-          typeof insight.potentialSaving === 'number'
-            ? insight.potentialSaving
-            : null,
-        affiliateUrl: link,
-      },
-    });
-  });
+      return prisma.insight.create({
+        data: {
+          userId,
+          type: insight.type || 'INFO',
+          title: insight.title || 'Conseil financier',
+          description: insight.description || '',
+          potentialSaving:
+            typeof insight.potentialSaving === 'number'
+              ? insight.potentialSaving
+              : null,
+          affiliateUrl: link,
+        },
+      });
+    }),
+  );
 
-  await Promise.all(insightPromises);
   revalidatePath('/dashboard');
   return { success: true, message: 'audit_success' };
 }
 
 export async function categorizeTransactions(titles: string[]) {
-  if (!titles || titles.length === 0) return {};
+  const session = await auth();
+  if (!session?.user?.id) throw new Error('Non autorisé');
+
+  if (!Array.isArray(titles) || titles.length === 0) return {};
+
+  const validTitles = titles.filter((t): t is string => typeof t === 'string');
+  if (validTitles.length === 0) return {};
+
+  if (!(await requirePremiumUser(session.user.id))) {
+    return {};
+  }
+
+  const now = Date.now();
+  const lastCall = lastCategorizeByUser.get(session.user.id) || 0;
+  if (now - lastCall < CATEGORIZE_COOLDOWN_MS) {
+    return buildLocalCategories(validTitles);
+  }
+  lastCategorizeByUser.set(session.user.id, now);
+
+  const uniqueBatch = Array.from(
+    new Set(validTitles.map((t) => t.slice(0, MAX_TITLE_LENGTH))),
+  ).slice(0, MAX_CATEGORIZE_TITLES);
 
   try {
     const ai = getGeminiClient();
     const prompt = `Classifie rigoureusement ces libellés bancaires : ${JSON.stringify(
-      titles,
+      uniqueBatch,
     )}.
 Catégories autorisées exclusivement : LOGEMENT, ENERGIE, ALIMENTATION, TRANSPORT, ABONNEMENTS, LOISIRS, SANTE, AUTRE.
 Réponds STRICTEMENT en JSON : {"Libellé exact": "CATEGORIE"}`;
@@ -164,16 +230,13 @@ Réponds STRICTEMENT en JSON : {"Libellé exact": "CATEGORIE"}`;
 
     const parsed = extractJsonFromResponse(response.text || '') || {};
     const result: Record<string, string> = {};
-    for (const title of titles) {
-      result[title] = parsed[title] || getLocalFallbackCategory(title);
+    for (const title of validTitles) {
+      const key = title.slice(0, MAX_TITLE_LENGTH);
+      result[title] = parsed[key] || getLocalFallbackCategory(title);
     }
     return result;
-  } catch (error) {
+  } catch {
     console.warn('Bascule sur le moteur de classification local.');
-    const fallback: Record<string, string> = {};
-    for (const title of titles) {
-      fallback[title] = getLocalFallbackCategory(title);
-    }
-    return fallback;
+    return buildLocalCategories(validTitles);
   }
 }
