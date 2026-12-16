@@ -10,7 +10,7 @@ import { getLocalFallbackCategory } from '@/lib/categorizer';
 import { generateLocalAudit, FallbackInsight } from '@/lib/audit-fallback';
 import { AI_MESSAGES, LANG_NAMES, normalizeLang } from '@/lib/ai-messages';
 
-const AUDIT_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes entre 2 audits
+const AUDIT_COOLDOWN_MS = 2 * 60 * 1000; // 10 minutes entre 2 audits
 const CATEGORIZE_COOLDOWN_MS = 60 * 1000; // 1 minute par instance serveur
 const MAX_AUDIT_EXPENSES = 100;
 const MAX_CATEGORIZE_TITLES = 30;
